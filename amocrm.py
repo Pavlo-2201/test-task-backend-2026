@@ -1,4 +1,5 @@
 import time
+from inspect import signature
 from typing import Type, Any, Iterator
 
 import requests
@@ -76,7 +77,11 @@ class BaseEntity:
         return str(self)
 
     def get_field(self, field_name):
-        return self.custom_fields_values.get(field_name, {}).get('value')
+        return ((self.custom_fields_values or {}).get(field_name) or {}).get('value')
+
+    def as_dict(self):
+        derived = {"contacts", "companies", "tags", "_new_next_date"}
+        return {name: value for name, value in vars(self).items() if name not in derived}
 
     def set_field(self, field_name, field_value, field_id=None):
         custom_field = self.custom_fields_values.get(field_name)
@@ -203,10 +208,8 @@ class Lead(BaseEntity):
         self.custom_fields_values = custom_fields_values
         self._embedded = _embedded
         self.tags = []
-        self.contacts = []
-        self.companies = []
-        if not _embedded:
-            return
+        self.contacts = (_embedded or {}).get(CONTACTS) or []
+        self.companies = (_embedded or {}).get(COMPANIES) or []
 
 
 def amocrm_get(obj_cls: Type[BaseEntity],
@@ -239,7 +242,8 @@ def amocrm_get(obj_cls: Type[BaseEntity],
     base_url = ""
     url = f"{base_url}{obj_cls.url}"
     entity_name = obj_cls.entity_name
-    schema = obj_cls.get_schema(many=True)
+    fields = signature(obj_cls).parameters
+    following_next = False
 
     while True:
         response = None
@@ -259,36 +263,36 @@ def amocrm_get(obj_cls: Type[BaseEntity],
                 except Exception as e:
                     raise AmoCrmError(f"[!] {response.status_code if response else '<No code!>'} |"
                                       f" Неожиданная AMOCRM ошибка {e} ") from e
-        except AmoCrmNoConten:
+        except AmoCrmNoConten as error:
+            if following_next:
+                raise AmoCrmError("CRM returned HTTP 204 for a promised next page", error_code=204) from error
             break
-        if json_data is not None:
-            counter = 0
-            for entity in schema.load(json_data['_embedded'][entity_name]):
-                counter += 1
-                skip_entity = False
-                if custom_filter:
-                    # if custom filter is not None then check custom field,
-                    # if at least one not equal filter, set skip_entity value True and break checker
-                    #
-                    for key, value in custom_filter.items():
-                        if entity.get_field(key) != value:
-                            skip_entity = True
-                            break
-                # check if should pass entity
-                if skip_entity:
-                    pass
-                else:
-                    yield entity
+        if json_data is None:
+            raise AmoCrmError("Expected a CRM page, got JSON null")
+        for item in json_data['_embedded'][entity_name]:
+            record = {key: value for key, value in item.items() if key in fields}
+            custom_fields = record.get("custom_fields_values")
+            if isinstance(custom_fields, list):
+                record["custom_fields_values"] = {
+                    field["field_name"]: {
+                        "id": field.get("field_id"),
+                        "value": (field.get("values") or [{}])[0].get("value"),
+                    }
+                    for field in custom_fields
+                    if field.get("field_name")
+                }
+            entity = obj_cls(**record)
+            if custom_filter and any(entity.get_field(key) != value for key, value in custom_filter.items()):
+                continue
+            yield entity
 
-            # condition to stop while loop
-            if page:
-                break
-            if counter < limit:
-                break
-            time.sleep(1)
-            # reset url and params for page iteration
-            url = json_data['_links']['next']['href']
-            params = {}
+        next_page = (json_data.get('_links') or {}).get('next')
+        if page or next_page is None:
+            break
+        url = next_page['href']
+        following_next = True
+        time.sleep(1)
+        params = {}
 
 
 def response_handler(response):
