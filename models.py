@@ -54,3 +54,4 @@ class CrmRelatedEntity(db.Model):
     crm_id = mapped_column(BigInteger, primary_key=True)
     payload = mapped_column(JSONB, nullable=False)
     seen_run = mapped_column(Uuid)
+    merge_order = mapped_column(JSONB)

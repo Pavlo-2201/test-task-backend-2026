@@ -1,14 +1,14 @@
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from flask import Flask
-from sqlalchemy import create_engine, event, func, insert, select, text
+from sqlalchemy import create_engine, delete, event, func, insert, select, text
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from amocrm import COMPANIES, CONTACTS, CUSTOMERS, LEADS, Customer, Lead
+from amocrm import COMPANIES, CONTACTS, CUSTOMERS, LEADS, AmoCrmError, Customer, Lead
 from main import batches, collect_leads_customers
 from models import AbstractCustomer, CrmEntity, CrmRelatedEntity, db
 
@@ -30,6 +30,11 @@ def lead(crm_id, login=None, name="Lead", contacts=(), status_id=1):
         custom_fields_values={"Логин": {"value": login}} if login else None,
         _embedded={CONTACTS: list(contacts)},
     )
+
+
+def crm_response(status, payload=None):
+    return Mock(status_code=status, json=Mock(return_value=payload),
+                url="https://crm.example.test/leads", request=Mock(method="GET"))
 
 
 class PostgresCase(unittest.TestCase):
@@ -153,6 +158,35 @@ class SyncTests(PostgresCase):
         self.assertEqual(payload["general"]["name"], "Contact")
         self.assertEqual(payload["general"]["phone"], "123")
 
+    def test_conflicting_link_fields_have_the_same_result_at_different_batch_sizes(self):
+        outcomes = []
+        for size in (1, 500):
+            with self.subTest(batch_size=size):
+                left = self.seed_owner([(CUSTOMERS, 1, "left")], contacts=[
+                    {"id": 9, "name": "Удалить"}, {"id": 10, "phone": "123"},
+                ])
+                right = self.seed_owner([(CUSTOMERS, 2, "right")], contacts=[
+                    {"id": 9, "name": "Active"}, {"id": 10, "phone": "456"},
+                ])
+                self.assertLess(left, right)
+                winner = self.seed_owner([(LEADS, 10, None), (LEADS, 20, None)])
+
+                with patch("main.batches", side_effect=lambda items: batches(items, size=size)):
+                    self.sync(
+                        [customer(1, "left", contacts=[{"id": 9}, {"id": 10, "name": "Удалить"}]),
+                         customer(2, "right", contacts=[{"id": 9}, {"id": 10, "name": "Active"}])],
+                        [lead(10, "right", contacts=[{"id": 10, "phone": "789"}]), lead(20, "left")],
+                    )
+
+                self.assertEqual(self.scalar(select(CrmRelatedEntity.owner_id)), winner)
+                self.assertEqual(self.scalar(select(CrmRelatedEntity.crm_id)), 10)
+                payload = self.scalar(select(CrmRelatedEntity.payload))
+                self.assertEqual(payload["general"], {"id": 10, "name": "Active", "phone": "789"})
+                outcomes.append(payload)
+                with db.engine.begin() as connection:
+                    connection.execute(delete(AbstractCustomer))
+        self.assertEqual(outcomes[0], outcomes[1])
+
     def test_chained_merges_move_into_final_lead_owner(self):
         first = self.seed_owner([(CUSTOMERS, 1, "A")])
         second = self.seed_owner([(CUSTOMERS, 2, "B"), (LEADS, 10, "old")])
@@ -206,6 +240,39 @@ class SyncTests(PostgresCase):
             self.assertEqual(self.owner_of(CUSTOMERS, 1), existing)
             self.assertEqual(self.scalar(select(CrmEntity.login)), "old")
             self.assertEqual(self.scalar(select(CrmRelatedEntity.crm_id)), 7)
+
+    def test_204_after_next_rolls_back_instead_of_pruning(self):
+        existing = self.seed_owner([(LEADS, 1, None), (LEADS, 2, None)])
+        next_url = "https://crm.example.test/leads?page=2"
+        responses = [
+            crm_response(204),
+            crm_response(200, {"_embedded": {LEADS: [{"id": 1, "name": "changed"}]},
+                               "_links": {"next": {"href": next_url}}}),
+            crm_response(204),
+        ]
+        with patch("amocrm.requests.get", side_effect=responses) as get, patch("amocrm.time.sleep"):
+            with patch("main.batches", side_effect=lambda items: batches(items, size=1)):
+                with self.assertRaisesRegex(AmoCrmError, "HTTP 204 for a promised next page"):
+                    collect_leads_customers()
+
+        self.assertEqual(get.call_args.args[0], next_url)
+        self.assertEqual(self.owner_of(LEADS, 2), existing)
+        self.assertEqual(self.scalar(select(CrmEntity.name).where(CrmEntity.crm_id == 1)), "old")
+
+    def test_first_page_204_and_last_page_without_next_allow_pruning(self):
+        self.seed_owner([(LEADS, 1, None), (LEADS, 2, None), (LEADS, 3, None)])
+        responses = [
+            crm_response(204),
+            crm_response(200, {"_embedded": {LEADS: [{"id": 1}]},
+                               "_links": {"next": {"href": "https://crm.example.test/leads?page=2"}}}),
+            crm_response(200, {"_embedded": {LEADS: [{"id": 2}]}}),
+        ]
+        with patch("amocrm.requests.get", side_effect=responses), patch("amocrm.time.sleep"):
+            collect_leads_customers()
+
+        self.assertIsNotNone(self.owner_of(LEADS, 1))
+        self.assertIsNotNone(self.owner_of(LEADS, 2))
+        self.assertIsNone(self.owner_of(LEADS, 3))
 
     def test_partial_sync_skips_closed_statuses_and_preserves_absent_or_marked_data(self):
         existing = self.seed_owner([(CUSTOMERS, 1, "existing")])
@@ -263,11 +330,13 @@ class MigrationTests(PostgresCase):
             """)
 
         self.migrate("001_crm_entities.sql")
+        self.migrate("002_crm_link_merge_order.sql")
 
         self.assertEqual(self.scalar(select(func.count()).select_from(CrmEntity)), 2)
         self.assertEqual(self.scalar(select(CrmEntity.name).where(CrmEntity.kind == CUSTOMERS)), "customer")
         self.assertEqual(self.scalar(select(CrmEntity.owner_id).where(CrmEntity.kind == LEADS)), 1)
         self.assertEqual(self.scalar(select(CrmRelatedEntity.payload))["general"]["name"], "contact")
+        self.assertIsNone(self.scalar(select(CrmRelatedEntity.merge_order)))
         self.assertEqual(self.scalar(select(AbstractCustomer.send_methods).where(AbstractCustomer.id == 1)),
                          [{"type": "mail"}])
 

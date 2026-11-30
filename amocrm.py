@@ -243,6 +243,7 @@ def amocrm_get(obj_cls: Type[BaseEntity],
     url = f"{base_url}{obj_cls.url}"
     entity_name = obj_cls.entity_name
     fields = signature(obj_cls).parameters
+    following_next = False
 
     while True:
         response = None
@@ -262,7 +263,9 @@ def amocrm_get(obj_cls: Type[BaseEntity],
                 except Exception as e:
                     raise AmoCrmError(f"[!] {response.status_code if response else '<No code!>'} |"
                                       f" Неожиданная AMOCRM ошибка {e} ") from e
-        except AmoCrmNoConten:
+        except AmoCrmNoConten as error:
+            if following_next:
+                raise AmoCrmError("CRM returned HTTP 204 for a promised next page", error_code=204) from error
             break
         if json_data is None:
             raise AmoCrmError("Expected a CRM page, got JSON null")
@@ -284,10 +287,11 @@ def amocrm_get(obj_cls: Type[BaseEntity],
             yield entity
 
         next_page = (json_data.get('_links') or {}).get('next')
-        if page or not next_page:
+        if page or next_page is None:
             break
-        time.sleep(1)
         url = next_page['href']
+        following_next = True
+        time.sleep(1)
         params = {}
 
 

@@ -1,5 +1,5 @@
 import logging
-from itertools import islice
+from itertools import count, islice
 from uuid import uuid4
 
 from sqlalchemy import func, select
@@ -103,7 +103,7 @@ class OwnerIndex:
                 del self.by_login[key]
 
 
-def _sync_batch(storage, index, items, kind, serialize):
+def _sync_batch(storage, index, items, kind, serialize, link_positions):
     entities = {}
     related = []
     merges = []
@@ -152,16 +152,18 @@ def _sync_batch(storage, index, items, kind, serialize):
     links = {}
     for owner, related_kind, payload in related:
         key = (owner.root().id, related_kind, _crm_id(payload["general"]["id"]))
-        if key in links:
-            previous = links[key]
-            payload = {
-                part: {**previous[part], **payload[part]} for part in ("general", "api_value")
-            }
-        links[key] = payload
+        data, order = links.setdefault(key, (
+            {"general": {}, "api_value": {}},
+            {"general": {}, "api_value": {}},
+        ))
+        position = next(link_positions)
+        for part, fields in payload.items():
+            data[part].update(fields)
+            order[part].update(dict.fromkeys(fields, (position, 0)))
     for chunk in batches(links.items()):
         storage.upsert_links([
-            dict(owner_id=owner_id, kind=related_kind, crm_id=crm_id, payload=payload)
-            for (owner_id, related_kind, crm_id), payload in chunk
+            dict(owner_id=owner_id, kind=related_kind, crm_id=crm_id, payload=payload, merge_order=order)
+            for (owner_id, related_kind, crm_id), (payload, order) in chunk
         ])
     storage.touch_owners({owner.root().id for owner, _, _, _ in entities.values()})
 
@@ -178,13 +180,14 @@ def collect_leads_customers(is_full=True):
             (Customer, CUSTOMERS, f"{COMPANIES},{CONTACTS}", 111349, get_customer_json),
             (Lead, LEADS, CONTACTS, 143, get_lead_json),
         )
+        link_positions = count(1)
         for entity_class, kind, fields, skip_status, serialize in streams:
             logger.info("Collecting CRM %s (full=%s)", kind, is_full)
             stream = amocrm_get(entity_class, _with=fields)
             if not is_full:
                 stream = (item for item in stream if item.status_id != skip_status)
             for batch in batches(stream):
-                _sync_batch(storage, index, batch, kind, serialize)
+                _sync_batch(storage, index, batch, kind, serialize, link_positions)
 
         if is_full:
             storage.prune()
